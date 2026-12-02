@@ -140,7 +140,8 @@ def save_config(
     ConfigConflictError instead of writing when the file holds a valid config
     other than ``base``, so an outside edit the app has not applied yet is not
     overwritten. A missing or invalid file is overwritten; a blank one counts
-    as an empty config, as it does at startup.
+    as an empty config, as it does at startup. A file that exists but cannot
+    be read raises OSError, since it may hold an edit the app cannot see.
     """
     text = dump_config(config)
     with watcher.own_write(text) if watcher else contextlib.nullcontext():
@@ -151,10 +152,17 @@ def save_config(
 
 
 def _read_valid_config(path: str) -> AppConfig | None:
+    """Return the config in ``path``, or None if it is missing or invalid.
+
+    Other read errors, such as a permission error, propagate.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError, UnicodeDecodeError:
+        return None
+    try:
         return parse_config(text) if text.strip() else AppConfig()
-    except Exception:  # noqa: BLE001 - as in the watcher, unreadable is no config
+    except yaml.YAMLError, ValueError:
         return None
 
 

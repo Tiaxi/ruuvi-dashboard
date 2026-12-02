@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 
@@ -647,6 +648,27 @@ class TestOutsideEditRace:
 
         assert app_state.config.tags[0].name == "API"
         self._assert_disk_matches_runtime(app_state)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+    async def test_save_over_unreadable_file_returns_500(
+        self, client, app_state, dashboard_before
+    ):
+        """A file the collector cannot read is kept, not replaced (issue #68)."""
+        config_file = Path(app_state.config_path)
+        config_file.write_text(self.EDITED)
+        config_file.chmod(0)
+        try:
+            resp = await client.patch(
+                "/api/tags/AA:BB:CC:DD:EE:FF", json={"name": "API"}
+            )
+        finally:
+            config_file.chmod(0o600)
+
+        assert resp.status_code == 500
+        assert app_state.config_path in resp.json()["detail"]
+        assert config_file.read_text() == self.EDITED
+        assert app_state.config.tags[0].name == "Room A"
+        assert Path(app_state.dashboard_path).read_text() == dashboard_before
 
 
 class TestApplyConfigWriter:
