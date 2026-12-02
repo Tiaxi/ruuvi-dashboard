@@ -1,6 +1,6 @@
 # Pinned versions; see "Pinned versions" in the README for how to upgrade.
 # The uv image is a named stage so Dependabot sees it as a normal FROM line.
-FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 FROM python:3.14.10-slim-bookworm
 
