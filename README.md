@@ -84,6 +84,11 @@ that owns the project folder. That user must be able to write to `config/` and
 come with the clone, and the usual umask (022) gives that.
 
 **Bluetooth.** The collector talks to BlueZ through the host's system D-Bus.
+The collector checks the D-Bus owner of `org.bluez` every 15 seconds. If
+BlueZ stops or restarts during a system update, the collector exits and
+Compose's `unless-stopped` policy starts a fresh scan. A quiet sensor or
+an empty tag list does not trigger a restart.
+
 Raspberry Pi OS and Debian 12 (bookworm) let every user do that (their
 `/etc/dbus-1/system.d/bluetooth.conf` has `<allow send_destination="org.bluez"/>`
 under `<policy context="default">`), so scanning needs nothing more. If your

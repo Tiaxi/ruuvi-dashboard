@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from enum import StrEnum
 
 from bleak import AdvertisementData, BleakScanner, BLEDevice
@@ -12,9 +13,35 @@ from config import AppConfig, ReadingsStore
 from decoder import RuuviReading, decode_rawv2
 from writer import MetricsWriter
 
+if sys.platform == "linux":
+    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast.aio import MessageBus
+
 logger = logging.getLogger(__name__)
 
 RUUVI_COMPANY_ID = 0x0499
+SCAN_START_TIMEOUT_SECONDS = 30
+BLUEZ_CHECK_SECONDS = 15
+DBUS_TIMEOUT_SECONDS = 5
+
+
+async def _bluez_owner(bus: MessageBus) -> str:
+    """Identify the running bluetoothd, even across a fast service restart."""
+    async with asyncio.timeout(DBUS_TIMEOUT_SECONDS):
+        reply = await bus.call(
+            Message(
+                destination="org.freedesktop.DBus",
+                path="/org/freedesktop/DBus",
+                interface="org.freedesktop.DBus",
+                member="GetNameOwner",
+                signature="s",
+                body=["org.bluez"],
+            )
+        )
+    if reply.message_type == MessageType.ERROR:
+        msg = f"Cannot determine BlueZ owner: {reply.error_name}"
+        raise RuntimeError(msg)
+    return reply.body[0]
 
 
 class ScannerStatus(StrEnum):
@@ -107,21 +134,44 @@ class RuuviScanner:
         self._loop = asyncio.get_running_loop()
         self.status = ScannerStatus.STARTING
         logger.info("Starting BLE scan...")
+        bus = None
         try:
-            scanner = BleakScanner(detection_callback=self._detection_callback)
-            await scanner.start()
-            self.status = ScannerStatus.RUNNING
-            try:
-                await asyncio.Event().wait()
-            finally:
-                logger.info("Stopping BLE scan...")
-                try:
-                    await scanner.stop()
-                except Exception:
-                    logger.debug("Error stopping scanner (expected during shutdown)")
+            if sys.platform == "linux":
+                bus = MessageBus(bus_type=BusType.SYSTEM)
+                async with asyncio.timeout(DBUS_TIMEOUT_SECONDS):
+                    await bus.connect()
+            await self._scan(bus)
         except asyncio.CancelledError:
             self.status = ScannerStatus.STOPPED
             raise
         except Exception:
             self.status = ScannerStatus.FAILED
             raise
+        finally:
+            if bus is not None:
+                bus.disconnect()
+
+    async def _scan(self, bus: MessageBus | None) -> None:
+        # A BlueZ restart silently drops discovery while Bleak stays alive.
+        # Capture the owner before start() so a restart during startup counts.
+        owner = await _bluez_owner(bus) if bus is not None else None
+        scanner = BleakScanner(detection_callback=self._detection_callback)
+        async with asyncio.timeout(SCAN_START_TIMEOUT_SECONDS):
+            await scanner.start()
+        self.status = ScannerStatus.RUNNING
+        try:
+            if bus is None:
+                await asyncio.Event().wait()
+                return
+            while True:
+                await asyncio.sleep(BLUEZ_CHECK_SECONDS)
+                if await _bluez_owner(bus) != owner:
+                    msg = "BlueZ restarted, BLE discovery session lost"
+                    raise RuntimeError(msg)
+        finally:
+            logger.info("Stopping BLE scan...")
+            try:
+                async with asyncio.timeout(DBUS_TIMEOUT_SECONDS):
+                    await scanner.stop()
+            except Exception:
+                logger.debug("Error stopping BLE scan", exc_info=True)
