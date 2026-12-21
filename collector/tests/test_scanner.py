@@ -1,6 +1,8 @@
 import asyncio
 import logging
-from unittest.mock import AsyncMock, patch
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from conftest import FakeClock, mac_for, make_reading
@@ -20,7 +22,67 @@ def make_scanner():
     return RuuviScanner(AppConfig(), writer=None, readings=ReadingsStore())
 
 
+def owner_reply(name):
+    return SimpleNamespace(
+        message_type=scanner_module.MessageType.METHOD_RETURN, body=[name]
+    )
+
+
 class TestScannerRun:
+    @pytest.fixture(autouse=True)
+    def bus(self, monkeypatch):
+        if sys.platform != "linux":
+            return None
+        bus = Mock(spec=scanner_module.MessageBus)
+        bus.call.return_value = owner_reply(":1.23")
+        monkeypatch.setattr(scanner_module, "MessageBus", Mock(return_value=bus))
+        monkeypatch.setattr(scanner_module, "BLUEZ_CHECK_SECONDS", 0)
+        return bus
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="BlueZ is Linux-only")
+    async def test_bluez_restart_fails_the_worker_even_after_quiet_scans(self, bus):
+        bleak = AsyncMock()
+        scanner = make_scanner()
+        bus.call.side_effect = [
+            owner_reply(":1.23"),
+            owner_reply(":1.23"),
+            owner_reply(":1.42"),
+        ]
+        # The old scanner cannot stop its session on the new daemon.
+        bleak.stop.side_effect = RuntimeError("no discovery session")
+
+        with patch.object(scanner_module, "BleakScanner", return_value=bleak):
+            with pytest.raises(RuntimeError, match="BlueZ restarted"):
+                await asyncio.wait_for(scanner.run(), timeout=1)
+
+        assert scanner.status == ScannerStatus.FAILED
+        assert bus.call.await_count == 3
+        request = bus.call.call_args.args[0]
+        assert request.member == "GetNameOwner"
+        assert request.body == ["org.bluez"]
+        bleak.stop.assert_awaited_once()
+        bus.disconnect.assert_called_once()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="BlueZ is Linux-only")
+    async def test_bluez_disappears(self, bus):
+        bleak = AsyncMock()
+        scanner = make_scanner()
+        bus.call.side_effect = [
+            owner_reply(":1.23"),
+            SimpleNamespace(
+                message_type=scanner_module.MessageType.ERROR,
+                error_name="org.freedesktop.DBus.Error.NameHasNoOwner",
+            ),
+        ]
+
+        with patch.object(scanner_module, "BleakScanner", return_value=bleak):
+            with pytest.raises(RuntimeError, match="NameHasNoOwner"):
+                await asyncio.wait_for(scanner.run(), timeout=1)
+
+        assert scanner.status == ScannerStatus.FAILED
+        bleak.stop.assert_awaited_once()
+        bus.disconnect.assert_called_once()
+
     async def test_start_failure_raises_and_marks_failed(self):
         bleak = AsyncMock()
         bleak.start.side_effect = RuntimeError("BLE adapter unavailable")
@@ -33,6 +95,18 @@ class TestScannerRun:
         assert scanner.status == ScannerStatus.FAILED
         bleak.stop.assert_not_awaited()
 
+    async def test_stalled_start_fails_the_worker(self, monkeypatch):
+        monkeypatch.setattr(scanner_module, "SCAN_START_TIMEOUT_SECONDS", 0)
+        bleak = AsyncMock()
+        bleak.start.side_effect = asyncio.Event().wait
+        scanner = make_scanner()
+
+        with patch.object(scanner_module, "BleakScanner", return_value=bleak):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(scanner.run(), timeout=1)
+
+        assert scanner.status == ScannerStatus.FAILED
+
     async def test_running_then_cancelled_stops_scan(self):
         bleak = AsyncMock()
         scanner = make_scanner()
@@ -40,8 +114,9 @@ class TestScannerRun:
 
         with patch.object(scanner_module, "BleakScanner", return_value=bleak):
             task = asyncio.create_task(scanner.run())
-            while scanner.status != ScannerStatus.RUNNING:
-                await asyncio.sleep(0)
+            async with asyncio.timeout(1):
+                while scanner.status != ScannerStatus.RUNNING:
+                    await asyncio.sleep(0)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
